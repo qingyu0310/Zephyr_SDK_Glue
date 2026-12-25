@@ -115,6 +115,7 @@ static void hpm_mcan_state_change_handler(const struct device *dev);
 /*
  * CAST CAN doesn't support reporting CAN filter index, this function mannually look up the filter index
  */
+__attribute__((section(".isr")))
 static uint32_t hpm_mcan_get_first_filter_index(const mcan_rx_message_t *buf,
                                         const struct hpm_mcan_data *data)
 {
@@ -213,6 +214,37 @@ static void hpm_mcan_get_message_from_rxbuf(const struct device *dev, uint32_t b
     }
 }
 
+/* Fast ITCM RX FIFO reader for classic CAN (8-byte elements in AHB_SRAM). */
+__attribute__((section(".isr")))
+static bool hpm_mcan_read_rxfifo_fast(const struct device *dev, MCAN_Type *can, uint32_t fifo_index, mcan_rx_message_t *rx_frame)
+{
+#if defined(MCAN_SOC_MSG_BUF_IN_AHB_RAM) && (MCAN_SOC_MSG_BUF_IN_AHB_RAM == 1) && !defined(CONFIG_CAN_FD_MODE)
+    const uint32_t rxfs = (fifo_index == 0U) ? can->RXF0S : can->RXF1S;
+    if (MCAN_RXF0S_F0FL_GET(rxfs) == 0U) {
+        return false;
+    }
+    const uint32_t elem_index = MCAN_RXF0S_F0GI_GET(rxfs);
+    const uint32_t offset = (fifo_index == 0U) ? (MCAN_RXF0C_F0SA_GET(can->RXF0C) << 2)
+                                               : (MCAN_RXF1C_F1SA_GET(can->RXF1C) << 2);
+    const uint32_t *msg_hdr = (const uint32_t *)(mcan_get_ram_base(can) + offset + (16U * elem_index));
+    uint32_t *dst = (uint32_t *)rx_frame;
+    dst[0] = msg_hdr[0];
+    dst[1] = msg_hdr[1];
+    rx_frame->data_32[0] = msg_hdr[2];
+    rx_frame->data_32[1] = msg_hdr[3];
+    if (fifo_index == 0U) {
+        can->RXF0A = elem_index;
+    } else {
+        can->RXF1A = elem_index;
+    }
+    (void)dev;
+    return true;
+#else
+    (void)dev;
+    return mcan_read_rxfifo(can, fifo_index, rx_frame) == status_success;
+#endif
+}
+
 /* Get MCAN message from RX FIFO */
 __attribute__((section(".isr")))
 static bool hpm_mcan_get_message_from_rxfifo(const struct device *dev, uint32_t fifo_index)
@@ -224,7 +256,7 @@ static bool hpm_mcan_get_message_from_rxfifo(const struct device *dev, uint32_t 
     struct can_frame frame;
     void *cb_arg;
     mcan_rx_message_t s_can_rx_buf;
-    if (mcan_read_rxfifo(can, fifo_index, &s_can_rx_buf) != status_success) {
+    if (!hpm_mcan_read_rxfifo_fast(dev, can, fifo_index, &s_can_rx_buf)) {
         return false;
     }
 
