@@ -27,20 +27,16 @@
 #define HPM_MCAN_BITRATE_MAX (1000000UL) /* 1Mbps */
 #define HPM_MCAN_FD_BITRATE_MAX (8000000UL) /* 8Mbps */
 
-static mcan_rx_message_t s_can_rx_buf;
-static volatile bool has_sent_out;
-
-#define HPM_MCAN_NUM_TX_BUF_ELEMENTS (32U)
+/* Default CAN-FD RAM layout provides four dedicated TX buffers. */
+#define HPM_MCAN_NUM_TX_BUF_ELEMENTS (MCAN_TXBUF_SIZE_CANFD_DEFAULT / 2U)
 #define HPM_MCAN_NUM_RX_BUF_ELEMENTS (16U)
 
 #if defined(MCAN_SOC_MSG_BUF_IN_AHB_RAM) && (MCAN_SOC_MSG_BUF_IN_AHB_RAM == 1)
-ATTR_PLACE_AT("AHB_SRAM") uint32_t board_app_mcan_msg_buf[MCAN_MSG_BUF_SIZE_IN_WORDS];
-static mcan_msg_buf_attr_t s_can_info[] = {
-    {
-        .ram_base = (uint32_t) &board_app_mcan_msg_buf,
-        .ram_size = sizeof(board_app_mcan_msg_buf),
-    },
-};
+/* Each controller owns a separate, aligned message RAM slice. */
+ATTR_PLACE_AT("AHB_SRAM") __aligned(MCAN_MSG_BUF_ALIGNMENT_SIZE)
+uint32_t board_app_mcan_msg_buf[MCAN_SOC_MAX_COUNT][MCAN_MSG_BUF_SIZE_IN_WORDS];
+BUILD_ASSERT((MCAN_MSG_BUF_SIZE_IN_WORDS * sizeof(uint32_t)) %
+             MCAN_MSG_BUF_ALIGNMENT_SIZE == 0, "MCAN RAM slice must be aligned");
 #endif
 
 /* Default baudrate: 1Mbps @80MHz CAN clock */
@@ -81,6 +77,9 @@ struct hpm_mcan_data {
     struct k_mutex tx_mutex;
     enum can_state state;
     struct k_sem tx_sem;
+    /* Protected by irq_lock; synchronous waiters retain their reserved slot. */
+    uint32_t tx_reserved;
+    uint32_t tx_pending;
     struct k_sem tx_fin_sem[HPM_MCAN_NUM_TX_BUF_ELEMENTS];
 
     /* TX callback */
@@ -148,8 +147,11 @@ static void hpm_mcan_get_message_from_rxbuf(const struct device *dev, uint32_t b
     can_rx_callback_t cb;
     struct can_frame frame;
     void *cb_arg;
+    mcan_rx_message_t s_can_rx_buf;
     memset(&s_can_rx_buf, 0, sizeof(s_can_rx_buf));
-    mcan_read_rxbuf(can, buf_index, (mcan_rx_message_t *) &s_can_rx_buf);
+    if (mcan_read_rxbuf(can, buf_index, &s_can_rx_buf) != status_success) {
+        return;
+    }
 
     uint32_t filter_index = hpm_mcan_get_first_filter_index(&s_can_rx_buf, data);
     memset(&frame, 0, sizeof(frame));
@@ -174,6 +176,9 @@ static void hpm_mcan_get_message_from_rxbuf(const struct device *dev, uint32_t b
     frame.dlc = s_can_rx_buf.dlc;
     LOG_DBG("Frame on filter %d, ID: 0x%x", filter_index, frame.id);
     size_t data_len = can_dlc_to_bytes(frame.dlc);
+    if (data_len > sizeof(frame.data)) {
+        return;
+    }
     for (uint32_t i = 0; i < data_len; i++) {
         frame.data[i] = s_can_rx_buf.data_8[i];
     }
@@ -204,8 +209,9 @@ static void hpm_mcan_get_message_from_rxbuf(const struct device *dev, uint32_t b
     }
 }
 
-/* Get MCAN message from RX BUF */
-static void hpm_mcan_get_message_from_rxfifo(const struct device *dev, uint32_t fifo_index)
+/* Get MCAN message from RX FIFO */
+__attribute__((section(".isr")))
+static bool hpm_mcan_get_message_from_rxfifo(const struct device *dev, uint32_t fifo_index)
 {
     const struct hpm_mcan_config *cfg = dev->config;
     MCAN_Type *can = cfg->base;
@@ -213,60 +219,60 @@ static void hpm_mcan_get_message_from_rxfifo(const struct device *dev, uint32_t 
     can_rx_callback_t cb;
     struct can_frame frame;
     void *cb_arg;
-    memset(&s_can_rx_buf, 0, sizeof(s_can_rx_buf));
-    mcan_read_rxfifo(can, fifo_index, (mcan_rx_message_t *) &s_can_rx_buf);
+    mcan_rx_message_t s_can_rx_buf;
+    if (mcan_read_rxfifo(can, fifo_index, &s_can_rx_buf) != status_success) {
+        return false;
+    }
 
     uint32_t filter_index = hpm_mcan_get_first_filter_index(&s_can_rx_buf, data);
-    memset(&frame, 0, sizeof(frame));
+    if (filter_index == (uint32_t)-EINVAL) {
+        return true;
+    }
+
+    uint8_t flags = 0U;
     if (s_can_rx_buf.use_ext_id) {
         frame.id = s_can_rx_buf.ext_id;
+        flags |= CAN_FRAME_IDE;
     } else {
         frame.id = s_can_rx_buf.std_id;
     }
-    frame.flags = 0;
     if (s_can_rx_buf.canfd_frame) {
-        frame.flags |= CAN_FRAME_FDF;
+        flags |= CAN_FRAME_FDF;
     }
     if (s_can_rx_buf.rtr) {
-        frame.flags |= CAN_FRAME_RTR;
-    }
-    if (s_can_rx_buf.use_ext_id) {
-        frame.flags |= CAN_FRAME_IDE;
+        flags |= CAN_FRAME_RTR;
     }
     if (s_can_rx_buf.bitrate_switch) {
-        frame.flags |= CAN_FRAME_BRS;
+        flags |= CAN_FRAME_BRS;
     }
+    frame.flags = flags;
     frame.dlc = s_can_rx_buf.dlc;
-    LOG_DBG("Frame on filter %d, ID: 0x%x", filter_index, frame.id);
     size_t data_len = can_dlc_to_bytes(frame.dlc);
-    for (uint32_t i = 0; i < data_len; i++) {
-        frame.data[i] = s_can_rx_buf.data_8[i];
+    if (data_len > sizeof(frame.data)) {
+        return true;
+    }
+    memcpy(frame.data, s_can_rx_buf.data_8, data_len);
+
+    /* If RTR bit does not match filter RTR mask and bit, drop current frame */
+    bool rtr_filter_mask = (data->filter_rtr_mask & BIT(filter_index)) != 0;
+    bool rtr_filter = (data->filter_rtr & BIT(filter_index)) != 0;
+    bool rtr_in_frame = (flags & CAN_FRAME_RTR) != 0;
+    if ((rtr_filter_mask != rtr_in_frame) || (rtr_filter != rtr_in_frame)) {
+        return true;
     }
 
-    /* Handle RX filter callback */
-    if (filter_index != -EINVAL) {
-        /* If RTR bit does not match filter RTR mask and bit, drop current frame */
-        bool rtr_filter_mask = (data->filter_rtr_mask & BIT(filter_index)) != 0;
-        bool rtr_filter = (data->filter_rtr & BIT(filter_index)) != 0;
-        bool rtr_in_frame = (frame.flags & CAN_FRAME_RTR);
-        if ((rtr_filter_mask != rtr_in_frame) || (rtr_filter != rtr_in_frame)) {
-            return;
-        }
-
-        if (s_can_rx_buf.use_ext_id) {
-            cb = data->rx_cb_ext[filter_index];
-            cb_arg = data->rx_cb_arg_ext[filter_index];
-        } else {
-            cb = data->rx_cb_std[filter_index];
-            cb_arg = data->rx_cb_arg_std[filter_index];
-        }
-
-        if (cb != NULL) {
-            cb(dev, &frame, cb_arg);
-        } else {
-            LOG_DBG("cb missing");
-        }
+    if (s_can_rx_buf.use_ext_id) {
+        cb = data->rx_cb_ext[filter_index];
+        cb_arg = data->rx_cb_arg_ext[filter_index];
+    } else {
+        cb = data->rx_cb_std[filter_index];
+        cb_arg = data->rx_cb_arg_std[filter_index];
     }
+
+    if (cb != NULL) {
+        cb(dev, &frame, cb_arg);
+    }
+    return true;
 }
 
 __attribute__((section(".isr")))static void hpm_mcan_isr(const struct device *dev)
@@ -274,13 +280,21 @@ __attribute__((section(".isr")))static void hpm_mcan_isr(const struct device *de
     const struct hpm_mcan_config *cfg = dev->config;
     MCAN_Type *can = cfg->base;
     uint32_t flags = mcan_get_interrupt_flags(can);
-    /* New message is available in RXFIFO0 */
-    if ((flags & MCAN_INT_RXFIFO0_NEW_MSG) != 0) {
-        hpm_mcan_get_message_from_rxfifo(dev, 0);
+    /* Acknowledge NEW_MSG before draining. Clearing it after a callback can
+     * erase a notification for another frame that arrived during the callback.
+     * Service actual fill levels even if NEW_MSG was lost in an earlier ISR. */
+    const uint32_t rx_new_flags = MCAN_INT_RXFIFO0_NEW_MSG | MCAN_INT_RXFIFO1_NEW_MSG;
+    mcan_clear_interrupt_flags(can, flags & rx_new_flags);
+    flags &= ~rx_new_flags;
+    while (MCAN_RXF0S_F0FL_GET(can->RXF0S) != 0U) {
+        if (!hpm_mcan_get_message_from_rxfifo(dev, 0)) {
+            break;
+        }
     }
-    /* New message is available in RXFIFO1 */
-    if ((flags & MCAN_INT_RXFIFO1_NEW_MSG) != 0U) {
-        hpm_mcan_get_message_from_rxfifo(dev, 1);
+    while (MCAN_RXF1S_F1FL_GET(can->RXF1S) != 0U) {
+        if (!hpm_mcan_get_message_from_rxfifo(dev, 1)) {
+            break;
+        }
     }
     /* New message is available in RXBUF */
     if ((flags & MCAN_INT_MSG_STORE_TO_RXBUF) != 0U) {
@@ -296,8 +310,19 @@ __attribute__((section(".isr")))static void hpm_mcan_isr(const struct device *de
     }
     /* Transmit completed */
     if ((flags & MCAN_EVENT_TRANSMIT) != 0U) {
-        has_sent_out = true;
-        hpm_mcan_tc_event_handler(dev, 0);
+        /* Acknowledge before releasing the slot: a newly submitted frame must
+         * not have its completion cleared by the tail of this ISR. */
+        mcan_clear_interrupt_flags(can, flags & MCAN_EVENT_TRANSMIT);
+        flags &= ~MCAN_EVENT_TRANSMIT;
+        struct hpm_mcan_data *data = dev->data;
+        /* TXBTO retains old completions until a new request for that slot.
+         * Only software-pending slots with no hardware request may complete. */
+        const uint32_t completed = can->TXBTO & ~can->TXBRP & data->tx_pending;
+        for (uint32_t index = 0; index < HPM_MCAN_NUM_TX_BUF_ELEMENTS; ++index) {
+            if ((completed & BIT(index)) != 0U) {
+                hpm_mcan_tc_event_handler(dev, index);
+            }
+        }
     }
 
     /* Error happened */
@@ -321,14 +346,15 @@ static int hpm_mcan_init(const struct device *dev)
     k_mutex_init(&data->inst_mutex);
     k_mutex_init(&data->tx_mutex);
     k_sem_init(&data->tx_sem, HPM_MCAN_NUM_TX_BUF_ELEMENTS, HPM_MCAN_NUM_TX_BUF_ELEMENTS);
+    data->tx_reserved = 0U;
+    data->tx_pending = 0U;
 
     for (uint32_t i= 0; i < ARRAY_SIZE(data->tx_fin_sem); i++) {
-        k_sem_init(&data->tx_fin_sem[i], 1, 1);
+        k_sem_init(&data->tx_fin_sem[i], 0, 1);
     }
 
     data->filter_rtr = 0;
     data->filter_rtr_mask = 0;
-    has_sent_out = true;
 
     /* Configure dt provided device signals when available */
     ret = pinctrl_apply_state(cfg->pincfg, PINCTRL_STATE_DEFAULT);
@@ -338,7 +364,15 @@ static int hpm_mcan_init(const struct device *dev)
     }
 
 #if defined(MCAN_SOC_MSG_BUF_IN_AHB_RAM) && (MCAN_SOC_MSG_BUF_IN_AHB_RAM == 1)
-    status = mcan_set_msg_buf_attr(can, &s_can_info[0]);
+    const uint32_t instance = mcan_get_instance_from_base(can);
+    if (instance >= ARRAY_SIZE(board_app_mcan_msg_buf)) {
+        return -EINVAL;
+    }
+    const mcan_msg_buf_attr_t msg_buf_attr = {
+        .ram_base = (uint32_t)&board_app_mcan_msg_buf[instance][0],
+        .ram_size = sizeof(board_app_mcan_msg_buf[instance]),
+    };
+    status = mcan_set_msg_buf_attr(can, &msg_buf_attr);
     if (status != status_success) {
         LOG_ERR("MCAN set msg buf in AHB RAM failed");
         return -EAGAIN;
@@ -347,14 +381,16 @@ static int hpm_mcan_init(const struct device *dev)
 
     mcan_get_default_config(can, config);
 
+    config->baudrate = cfg->common.bitrate;
+
     clock_add_to_group(cfg->clock_name, 0);
 
     clock_set_source_divider(cfg->clock_name, cfg->clock_src, cfg->clock_div);
 
-    /* Set Interrupt Enable Mask */
+    /* Set Interrupt Enable Mask: enable TXBTIE per-slot only for Zephyr can_send() */
     uint32_t interrupt_mask = MCAN_EVENT_RECEIVE | MCAN_EVENT_TRANSMIT | MCAN_EVENT_ERROR;
     config->interrupt_mask = interrupt_mask;
-    config->txbuf_trans_interrupt_mask = ~0UL;
+    config->txbuf_trans_interrupt_mask = 0UL;
 
     /* Set CAN filter list */
     config->all_filters_config.ext_id_filter_list.mcan_filter_elem_count = data->ext_filter_count;
@@ -363,9 +399,16 @@ static int hpm_mcan_init(const struct device *dev)
     config->all_filters_config.std_id_filter_list.filter_elem_list = data->std_filters;
 
     mcan_get_default_ram_config(can, &config->ram_config, true);
+    if (config->ram_config.txbuf_dedicated_txbuf_elem_count < HPM_MCAN_NUM_TX_BUF_ELEMENTS) {
+        LOG_ERR("Insufficient dedicated MCAN TX buffers");
+        return -EINVAL;
+    }
 
     uint32_t can_clk_freq = clock_get_frequency(cfg->clock_name);
     status = mcan_init(can, config, can_clk_freq);
+    /* printk("CAN: clock=%lu baud=%lu NBTP=0x%08lx\n",
+           (unsigned long)can_clk_freq, (unsigned long)config->baudrate,
+           (unsigned long)can->NBTP); */
     if (status != status_success) {
         ret = -EAGAIN;
     } else {
@@ -530,12 +573,6 @@ static int hpm_mcan_send(const struct device *dev,
 		return -ENETDOWN;
 	}
 
-    while (!has_sent_out) {
-
-    }
-
-    has_sent_out = false;
-
     (void) hpm_mcan_get_state(dev, &state, NULL);
     if (state == CAN_STATE_BUS_OFF) {
         LOG_DBG("Transmit failed, bus-off");
@@ -551,23 +588,54 @@ static int hpm_mcan_send(const struct device *dev,
     memset(&tx_buf, 0, sizeof(tx_buf));
     convert_can_frame_to_mcan_frame(frame, &tx_buf);
 
-    k_mutex_lock(&data->tx_mutex, timeout);
+    ret = k_mutex_lock(&data->tx_mutex, timeout);
+    if (ret != 0) {
+        k_sem_give(&data->tx_sem);
+        return -EAGAIN;
+    }
 
-    data->tx_fin_cb[0] = callback;
-    data->tx_fin_cb_arg[0] = user_data;
+    unsigned int key = irq_lock();
+    uint32_t index;
+    for (index = 0; index < HPM_MCAN_NUM_TX_BUF_ELEMENTS; ++index) {
+        if ((data->tx_reserved & BIT(index)) == 0U) {
+            break;
+        }
+    }
+    if (index == HPM_MCAN_NUM_TX_BUF_ELEMENTS) {
+        irq_unlock(key);
+        k_mutex_unlock(&data->tx_mutex);
+        k_sem_give(&data->tx_sem);
+        return -EAGAIN;
+    }
 
-    status = mcan_transmit_via_txbuf_nonblocking(can, 0, &tx_buf);
+    data->tx_reserved |= BIT(index);
+    data->tx_pending |= BIT(index);
+    data->tx_fin_cb[index] = callback;
+    data->tx_fin_cb_arg[index] = user_data;
+    can->TXBTIE |= BIT(index);
 
+    /* Publish metadata and submit atomically with respect to the completion ISR. */
+    status = mcan_transmit_via_txbuf_nonblocking(can, index, &tx_buf);
+    if (status != status_success) {
+        can->TXBTIE &= ~BIT(index);
+        data->tx_pending &= ~BIT(index);
+        data->tx_reserved &= ~BIT(index);
+    }
+    irq_unlock(key);
     k_mutex_unlock(&data->tx_mutex);
-    if (status != 0) {
+    if (status != status_success) {
+        k_sem_give(&data->tx_sem);
         return -EIO;
     }
 
     if (callback == NULL) {
         LOG_DBG("Waiting for TX complete");
-        k_sem_take(&data->tx_fin_sem[0], K_FOREVER);
+        k_sem_take(&data->tx_fin_sem[index], K_FOREVER);
+        key = irq_lock();
+        data->tx_reserved &= ~BIT(index);
+        irq_unlock(key);
+        k_sem_give(&data->tx_sem);
     }
-
 
     return 0;
 }
@@ -784,37 +852,38 @@ static int hpm_mcan_get_state(const struct device *dev,
                              struct can_bus_err_cnt *err_cnt)
 {
     int ret = 0;
-    mcan_protocol_status_t protocol_status;
     const struct hpm_mcan_config *cfg = dev->config;
     MCAN_Type *can = cfg->base;
     const struct hpm_mcan_data *data = dev->data;
-    mcan_error_count_t error_count;
-    memset(&error_count, 0, sizeof(mcan_error_count_t));
 
     if (!data->started) {
-        *state = CAN_STATE_STOPPED;
-    } else {
         if (state != NULL) {
-            uint8_t flags = mcan_get_interrupt_flags(can);
-            if ((flags & MCAN_EVENT_ERROR) != 0) {
-                mcan_parse_protocol_status(can->PSR, &protocol_status);
-                mcan_get_error_counter(can, &error_count);
-                if (protocol_status.in_bus_off_state) {
-                    *state = CAN_STATE_BUS_OFF;
-                } else if (protocol_status.in_warning_state) {
-                    *state = CAN_STATE_ERROR_WARNING;
-                } else if (protocol_status.in_error_passive_state) {
-                    *state = CAN_STATE_ERROR_PASSIVE;
-                } else {
-                    *state = CAN_STATE_ERROR_ACTIVE;
-                }
-            } else {
-                *state = CAN_STATE_ERROR_ACTIVE;
-            }
+            *state = CAN_STATE_STOPPED;
+        }
+        if (err_cnt != NULL) {
+            err_cnt->tx_err_cnt = 0;
+            err_cnt->rx_err_cnt = 0;
+        }
+        return 0;
+    }
+
+    if (state != NULL) {
+        mcan_protocol_status_t protocol_status;
+        mcan_parse_protocol_status(can->PSR, &protocol_status);
+        if (protocol_status.in_bus_off_state) {
+            *state = CAN_STATE_BUS_OFF;
+        } else if (protocol_status.in_warning_state) {
+            *state = CAN_STATE_ERROR_WARNING;
+        } else if (protocol_status.in_error_passive_state) {
+            *state = CAN_STATE_ERROR_PASSIVE;
+        } else {
+            *state = CAN_STATE_ERROR_ACTIVE;
         }
     }
 
     if (err_cnt != NULL) {
+        mcan_error_count_t error_count;
+        mcan_get_error_counter(can, &error_count);
         err_cnt->tx_err_cnt = error_count.transmit_error_count;
         err_cnt->rx_err_cnt = error_count.receive_error_count;
     }
@@ -865,14 +934,28 @@ static void hpm_mcan_set_state_change_callback(const struct device *dev,
 
 static void hpm_mcan_tc_event_handler(const struct device *dev, uint32_t index)
 {
+    const struct hpm_mcan_config *cfg = dev->config;
+    MCAN_Type *can = cfg->base;
     struct hpm_mcan_data *data = dev->data;
-    can_tx_callback_t tx_cb;
-    k_sem_give(&data->tx_sem);
-    tx_cb = data->tx_fin_cb[index];
-    if (tx_cb  == NULL) {
+    unsigned int key = irq_lock();
+    can->TXBTIE &= ~BIT(index);
+    if ((data->tx_pending & BIT(index)) == 0U) {
+        irq_unlock(key);
+        return;
+    }
+    data->tx_pending &= ~BIT(index);
+    const can_tx_callback_t tx_cb = data->tx_fin_cb[index];
+    void *const cb_arg = data->tx_fin_cb_arg[index];
+    if (tx_cb != NULL) {
+        data->tx_reserved &= ~BIT(index);
+    }
+    irq_unlock(key);
+    if (tx_cb == NULL) {
+        /* The synchronous caller releases the slot after consuming this signal. */
         k_sem_give(&data->tx_fin_sem[index]);
     } else {
-        tx_cb(dev, 0, data->tx_fin_cb_arg[index]);
+        k_sem_give(&data->tx_sem);
+        tx_cb(dev, 0, cb_arg);
     }
 }
 
@@ -919,6 +1002,7 @@ static int hpm_mcan_set_timing_data(const struct device *dev, const struct can_t
     config ->baudrate_fd = bitrate;
 
     uint32_t can_clk_freq = clock_get_frequency(cfg->clock_name);
+           dev->name, can_clk_freq, config->baudrate, (unsigned int)can->NBTP, (unsigned int)can->TDCR);
     hpm_stat_t status = mcan_init(can, config, can_clk_freq);
 
     if (status != status_success) {
@@ -1037,7 +1121,7 @@ static const struct can_driver_api hpm_mcan_driver_api = {
         static void hpm_mcan_irq_config_func##n(const struct device *dev); \
     \
     static const struct hpm_mcan_config hpm_mcan_cfg_##n = { \
-        .common = CAN_DT_DRIVER_CONFIG_INST_GET(inst, 0, 1000000), \
+        .common = CAN_DT_DRIVER_CONFIG_INST_GET(n, 0, 1000000), \
         .base = (MCAN_Type*)DT_INST_REG_ADDR(n), \
         .clock_name = (clock_name_t)DT_INST_PROP(n, clk_name), \
         .clock_src = (clk_src_t)DT_INST_PROP(n, clk_source), \
