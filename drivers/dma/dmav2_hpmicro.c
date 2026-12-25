@@ -70,7 +70,9 @@ static void hpm_dma_callback(const struct device *dev, void *param, uint8_t chan
 	if (success) {
 		ret = 0;
 	}
-	data->dma_callback(data->dev, data->user_data, channel, ret);
+	if (data->dma_callback != NULL) {
+		data->dma_callback(data->dev, data->user_data, channel, ret);
+	}
 }
 
 __attribute__((section(".isr")))static void dma_hpm_dma_irq_handler(const struct device *dev)
