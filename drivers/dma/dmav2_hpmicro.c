@@ -295,6 +295,7 @@ static int dma_hpm_dma_configure(const struct device *dev, uint32_t channel, str
 	return ret;
 }
 
+__attribute__((section(".isr")))
 static int dma_hpm_dma_start(const struct device *dev, uint32_t channel)
 {
 	struct call_back *data = DEV_CHANNEL_DATA(dev, channel);
@@ -351,6 +352,7 @@ static int dma_hpm_dma_resume(const struct device *dev, uint32_t channel)
 }
 
 
+__attribute__((section(".isr")))
 static int dma_hpm_dma_reload(const struct device *dev, uint32_t channel,
 				uint32_t src, uint32_t dst, size_t size)
 {
