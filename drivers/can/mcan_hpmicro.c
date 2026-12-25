@@ -27,8 +27,12 @@
 #define HPM_MCAN_BITRATE_MAX (1000000UL) /* 1Mbps */
 #define HPM_MCAN_FD_BITRATE_MAX (8000000UL) /* 8Mbps */
 
-/* Default CAN-FD RAM layout provides four dedicated TX buffers. */
+/* Classic CAN layout provides 16 dedicated TX buffers; CAN-FD provides 4. */
+#if defined(CONFIG_CAN_FD_MODE)
 #define HPM_MCAN_NUM_TX_BUF_ELEMENTS (MCAN_TXBUF_SIZE_CANFD_DEFAULT / 2U)
+#else
+#define HPM_MCAN_NUM_TX_BUF_ELEMENTS (MCAN_TXBUF_SIZE_CAN_DEFAULT / 2U)
+#endif
 #define HPM_MCAN_NUM_RX_BUF_ELEMENTS (16U)
 
 #if defined(MCAN_SOC_MSG_BUF_IN_AHB_RAM) && (MCAN_SOC_MSG_BUF_IN_AHB_RAM == 1)
@@ -398,7 +402,7 @@ static int hpm_mcan_init(const struct device *dev)
     config->all_filters_config.std_id_filter_list.mcan_filter_elem_count = data->std_filter_count;
     config->all_filters_config.std_id_filter_list.filter_elem_list = data->std_filters;
 
-    mcan_get_default_ram_config(can, &config->ram_config, true);
+    mcan_get_default_ram_config(can, &config->ram_config, IS_ENABLED(CONFIG_CAN_FD_MODE));
     if (config->ram_config.txbuf_dedicated_txbuf_elem_count < HPM_MCAN_NUM_TX_BUF_ELEMENTS) {
         LOG_ERR("Insufficient dedicated MCAN TX buffers");
         return -EINVAL;
